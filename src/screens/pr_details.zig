@@ -15,6 +15,7 @@ const PRDescriptionSection = @import("../tui/pr_description_section.zig").PRDesc
 const help_modal = @import("../tui/help_modal.zig");
 const review_modal = @import("../tui/review_modal.zig");
 const merge_modal = @import("../tui/merge_modal.zig");
+const patch_modal = @import("../tui/patch_modal.zig");
 const PRReviewAction = @import("../models/pr.zig").PRReviewAction;
 const PRMergeAction = @import("../models/pr.zig").PRMergeAction;
 const TextInput = vaxis.widgets.TextInput;
@@ -24,6 +25,7 @@ pub const PRDetailsScreen = struct {
         none,
         review,
         merge,
+        patch,
     };
 
     base: Screen,
@@ -41,6 +43,7 @@ pub const PRDetailsScreen = struct {
     pr_status_badge: ?[]const u8 = null,
     pr_lifecycle_badge: ?[]const u8 = null,
     pr_review_text: ?[]const u8 = null,
+    worktree_path: ?[]const u8 = null,
     pr_file_count_text: ?[]const u8 = null,
     pr_additions_text: ?[]const u8 = null,
     pr_deletions_text: ?[]const u8 = null,
@@ -50,6 +53,8 @@ pub const PRDetailsScreen = struct {
     merge_action: PRMergeAction = .merge_commit,
     modal_input: TextInput,
     modal_error: ?[]const u8 = null,
+    patch_text: ?[]const u8 = null,
+    patch_scroll_offset: usize = 0,
     flash_message: ?[]const u8 = null,
     flash_message_is_error: bool = false,
 
@@ -96,11 +101,13 @@ pub const PRDetailsScreen = struct {
         if (self.pr_status_badge) |badge| self.allocator.free(badge);
         if (self.pr_lifecycle_badge) |badge| self.allocator.free(badge);
         if (self.pr_review_text) |text| self.allocator.free(text);
+        if (self.worktree_path) |path| self.allocator.free(path);
         if (self.pr_file_count_text) |text| self.allocator.free(text);
         if (self.pr_additions_text) |text| self.allocator.free(text);
         if (self.pr_deletions_text) |text| self.allocator.free(text);
         if (self.flash_message) |message| self.allocator.free(message);
         if (self.modal_error) |message| self.allocator.free(message);
+        if (self.patch_text) |text| self.allocator.free(text);
         self.modal_input.deinit();
         if (self.pr) |*pr| pr.deinit(self.allocator);
 
@@ -134,6 +141,10 @@ pub const PRDetailsScreen = struct {
             },
             'c' => {
                 try self.checkoutWorktree();
+                return;
+            },
+            'p' => {
+                try self.openPatchModal();
                 return;
             },
             'd' => {
@@ -236,6 +247,10 @@ pub const PRDetailsScreen = struct {
             self.allocator.free(text);
             self.pr_review_text = null;
         }
+        if (self.worktree_path) |path| {
+            self.allocator.free(path);
+            self.worktree_path = null;
+        }
         if (self.pr_file_count_text) |text| {
             self.allocator.free(text);
             self.pr_file_count_text = null;
@@ -263,6 +278,7 @@ pub const PRDetailsScreen = struct {
         };
 
         self.pr = fetched_pr;
+        self.worktree_path = self.local_git_client.findExistingPRWorktree(self.pr_number) catch null;
 
         // Get file-organized diffs with hunks
         self.file_diffs = try self.github_client.fetchPRDiff(self.pr.?);
@@ -402,6 +418,17 @@ pub const PRDetailsScreen = struct {
                     .style = if (self.flash_message_is_error) theme.error_style else theme.success_style,
                 });
             }
+
+            if (self.worktree_path) |path| {
+                try header_segments.append(self.allocator, .{
+                    .text = " Worktree: ",
+                    .style = theme.muted_style,
+                });
+                try header_segments.append(self.allocator, .{
+                    .text = path,
+                    .style = theme.normal_style,
+                });
+            }
         }
 
         if (header_segments.items.len > 0) {
@@ -452,6 +479,7 @@ pub const PRDetailsScreen = struct {
         switch (self.active_modal) {
             .review => try review_modal.render(window, &self.modal_input, self.review_action, self.modal_error),
             .merge => try merge_modal.render(window, &self.modal_input, self.merge_action, self.modal_error),
+            .patch => try patch_modal.render(window, self.patch_text orelse "", self.patch_scroll_offset, self.modal_error),
             .none => {},
         }
     }
@@ -469,6 +497,7 @@ pub const PRDetailsScreen = struct {
             .{ .key = "v", .description = "Open the PR review modal" },
             .{ .key = "m", .description = "Open the PR merge/close modal" },
             .{ .key = "c", .description = "Check out the PR into a linked worktree" },
+            .{ .key = "p", .description = "Preview or submit a patch from the worktree" },
             .{ .key = "r", .description = "Refresh pull request details" },
         });
 
@@ -542,6 +571,9 @@ pub const PRDetailsScreen = struct {
         };
         defer result.deinit(self.allocator);
 
+        if (self.worktree_path) |path| self.allocator.free(path);
+        self.worktree_path = try self.allocator.dupe(u8, result.path);
+
         const message = if (result.reused_existing)
             try std.fmt.allocPrint(self.allocator, "Reused worktree: {s}", .{result.path})
         else
@@ -555,6 +587,7 @@ pub const PRDetailsScreen = struct {
         self.active_modal = .none;
         self.clearModalError();
         self.modal_input.clearRetainingCapacity();
+        self.patch_scroll_offset = 0;
     }
 
     fn handleModalInput(self: *@This(), key: vaxis.Key) !void {
@@ -563,10 +596,16 @@ pub const PRDetailsScreen = struct {
             return;
         }
 
+        if (self.active_modal == .patch) {
+            try self.handlePatchModalInput(key);
+            return;
+        }
+
         if (key.matches(vaxis.Key.tab, .{})) {
             switch (self.active_modal) {
                 .review => self.review_action = nextReviewAction(self.review_action),
                 .merge => self.merge_action = nextMergeAction(self.merge_action),
+                .patch => {},
                 .none => {},
             }
             self.clearModalError();
@@ -577,6 +616,7 @@ pub const PRDetailsScreen = struct {
             switch (self.active_modal) {
                 .review => self.review_action = previousReviewAction(self.review_action),
                 .merge => self.merge_action = previousMergeAction(self.merge_action),
+                .patch => {},
                 .none => {},
             }
             self.clearModalError();
@@ -587,6 +627,7 @@ pub const PRDetailsScreen = struct {
             switch (self.active_modal) {
                 .review => try self.submitReviewAction(),
                 .merge => try self.submitMergeAction(),
+                .patch => {},
                 .none => {},
             }
             return;
@@ -635,6 +676,80 @@ pub const PRDetailsScreen = struct {
 
         self.closeModal();
         try self.setFlashMessage(mergeSuccessMessage(self.merge_action), false);
+        self.loading = true;
+    }
+
+    fn openPatchModal(self: *@This()) !void {
+        const worktree_path = self.worktree_path orelse {
+            try self.setFlashMessage("Check out the PR worktree first.", true);
+            return;
+        };
+
+        const patch = self.local_git_client.diffWorktree(worktree_path) catch |err| {
+            const message = switch (err) {
+                error.GitCommandFailed => "Git failed while generating the patch.",
+                else => "Unable to generate a patch from the worktree.",
+            };
+            try self.setFlashMessage(message, true);
+            return;
+        };
+
+        if (self.patch_text) |text| self.allocator.free(text);
+        self.patch_text = patch;
+        self.patch_scroll_offset = 0;
+        self.clearModalError();
+
+        if (patch.len == 0) {
+            try self.setFlashMessage("No local changes found in the worktree.", true);
+            return;
+        }
+
+        self.active_modal = .patch;
+    }
+
+    fn handlePatchModalInput(self: *@This(), key: vaxis.Key) !void {
+        if (key.matches('j', .{})) {
+            self.patch_scroll_offset += 1;
+            return;
+        }
+
+        if (key.matches('k', .{})) {
+            if (self.patch_scroll_offset > 0) {
+                self.patch_scroll_offset -= 1;
+            }
+            return;
+        }
+
+        if (key.matches(vaxis.Key.enter, .{ .shift = true })) {
+            try self.submitPatchComment();
+        }
+    }
+
+    fn submitPatchComment(self: *@This()) !void {
+        const patch = self.patch_text orelse {
+            try self.setModalError("No patch is loaded.");
+            return;
+        };
+
+        const body = try std.fmt.allocPrint(
+            self.allocator,
+            "Patch from local worktree:\n```diff\n{s}\n```",
+            .{patch},
+        );
+        defer self.allocator.free(body);
+
+        self.github_client.submitPRReview(self.pr_number, .comment, body) catch |err| {
+            const message = switch (err) {
+                error.MissingReviewBody => "The generated patch comment is empty.",
+                error.GhCommandFailed => "GitHub CLI command failed while submitting the patch comment.",
+                else => "Unable to submit the patch comment.",
+            };
+            try self.setModalError(message);
+            return;
+        };
+
+        self.closeModal();
+        try self.setFlashMessage("Patch comment submitted.", false);
         self.loading = true;
     }
 

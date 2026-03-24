@@ -61,6 +61,7 @@ fn padKey(key: []const u8) []const u8 {
             'v' => " v ",
             'm' => " m ",
             'c' => " c ",
+            'p' => " p ",
             'd' => " d ",
             'f' => " f ",
             'r' => " r ",
