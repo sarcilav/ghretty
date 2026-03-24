@@ -56,6 +56,25 @@ pub const LocalGitClient = struct {
         };
     }
 
+    pub fn findExistingPRWorktree(self: *@This(), pr_number: u32) !?[]const u8 {
+        const repo_root = try self.findRepoRoot();
+        defer self.allocator.free(repo_root);
+
+        const worktree_path = try self.buildWorktreePath(repo_root, pr_number);
+        errdefer self.allocator.free(worktree_path);
+
+        if (try self.pathExists(worktree_path)) {
+            return worktree_path;
+        }
+
+        self.allocator.free(worktree_path);
+        return null;
+    }
+
+    pub fn diffWorktree(self: *@This(), worktree_path: []const u8) ![]const u8 {
+        return self.runGitCommandAlloc(worktree_path, &.{ "diff", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/" });
+    }
+
     fn findRepoRoot(self: *@This()) ![]const u8 {
         const output = try self.runGitCommandAlloc(null, &.{ "rev-parse", "--show-toplevel" });
         return trimOwned(self.allocator, output);
