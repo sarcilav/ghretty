@@ -26,12 +26,27 @@ pub const PR = struct {
     state: PRState,
     is_draft: bool,
     review_requested: bool,
+    head_ref_name: ?[]const u8 = null,
+    head_ref_oid: ?[]const u8 = null,
+    base_ref_name: ?[]const u8 = null,
     body: ?[]const u8 = null,
     files: ?std.ArrayList(FileChange) = null,
 
     pub fn deinit(self: *PR, allocator: std.mem.Allocator) void {
         allocator.free(self.title);
         allocator.free(self.author);
+
+        if (self.head_ref_name) |head_ref_name| {
+            allocator.free(head_ref_name);
+        }
+
+        if (self.head_ref_oid) |head_ref_oid| {
+            allocator.free(head_ref_oid);
+        }
+
+        if (self.base_ref_name) |base_ref_name| {
+            allocator.free(base_ref_name);
+        }
 
         if (self.body) |body| {
             allocator.free(body);
@@ -75,4 +90,5 @@ test "PR model" {
     try std.testing.expectEqualStrings("Test PR", pr.title);
     try std.testing.expect(pr.state == .open);
     try std.testing.expect(pr.review_requested == true);
+    try std.testing.expect(pr.head_ref_name == null);
 }
