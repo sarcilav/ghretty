@@ -26,7 +26,7 @@ pub const GitHubClient = struct {
         const pr_str = try std.fmt.allocPrint(self.allocator, "{}", .{pr_number});
         defer self.allocator.free(pr_str);
 
-        const result = try self.runGhCommand(&.{ "pr", "view", pr_str, "--json", "title,author,state,isDraft,body,files,number" });
+        const result = try self.runGhCommand(&.{ "pr", "view", pr_str, "--json", "title,author,state,isDraft,body,files,number,headRefName,headRefOid,baseRefName" });
         defer self.allocator.free(result);
 
         return try self.parsePRDetails(result);
@@ -404,6 +404,24 @@ pub const GitHubClient = struct {
         if (obj.get("body")) |body_val| {
             if (body_val == .string) {
                 pr.body = try self.allocator.dupe(u8, body_val.string);
+            }
+        }
+
+        if (obj.get("headRefName")) |head_ref_name_val| {
+            if (head_ref_name_val == .string) {
+                pr.head_ref_name = try self.allocator.dupe(u8, head_ref_name_val.string);
+            }
+        }
+
+        if (obj.get("headRefOid")) |head_ref_oid_val| {
+            if (head_ref_oid_val == .string) {
+                pr.head_ref_oid = try self.allocator.dupe(u8, head_ref_oid_val.string);
+            }
+        }
+
+        if (obj.get("baseRefName")) |base_ref_name_val| {
+            if (base_ref_name_val == .string) {
+                pr.base_ref_name = try self.allocator.dupe(u8, base_ref_name_val.string);
             }
         }
 
