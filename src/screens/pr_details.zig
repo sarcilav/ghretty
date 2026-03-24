@@ -394,7 +394,7 @@ pub const PRDetailsScreen = struct {
 
             if (self.flash_message) |message| {
                 try header_segments.append(self.allocator, .{
-                    .text = "\n",
+                    .text = " ",
                     .style = theme.normal_style,
                 });
                 try header_segments.append(self.allocator, .{
