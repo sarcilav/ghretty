@@ -4,6 +4,7 @@ const Screen = @import("screen.zig").Screen;
 const PR = @import("../models/pr.zig").PR;
 const git = @import("../models/git.zig");
 const GitHubClient = @import("../github/client.zig").GitHubClient;
+const LocalGitClient = @import("../local_git/client.zig").LocalGitClient;
 const layout = @import("../tui/layout.zig");
 const pr_presentation = @import("../tui/pr_presentation.zig");
 const theme = @import("../tui/theme.zig");
@@ -28,6 +29,7 @@ pub const PRDetailsScreen = struct {
     base: Screen,
     allocator: std.mem.Allocator,
     github_client: *GitHubClient,
+    local_git_client: *LocalGitClient,
     pr_number: u32 = 0,
     pr: ?PR = null,
     current_section: ?*Section = null,
@@ -57,12 +59,16 @@ pub const PRDetailsScreen = struct {
         const github_client = try allocator.create(GitHubClient);
         github_client.* = GitHubClient.init(allocator);
 
+        const local_git_client = try allocator.create(LocalGitClient);
+        local_git_client.* = LocalGitClient.init(allocator);
+
         const file_diffs = std.ArrayList(git.FileDiff){};
 
         self.* = .{
             .base = .{ .vtable = &vtable },
             .allocator = allocator,
             .github_client = github_client,
+            .local_git_client = local_git_client,
             .pr_number = pr_number,
             .file_diffs = file_diffs,
             .current_section_type = .description,
@@ -99,6 +105,7 @@ pub const PRDetailsScreen = struct {
         if (self.pr) |*pr| pr.deinit(self.allocator);
 
         self.allocator.destroy(self.github_client);
+        self.allocator.destroy(self.local_git_client);
         self.allocator.destroy(self);
     }
 
@@ -123,6 +130,10 @@ pub const PRDetailsScreen = struct {
             },
             'm' => {
                 try self.openMergeModal();
+                return;
+            },
+            'c' => {
+                try self.checkoutWorktree();
                 return;
             },
             'd' => {
@@ -457,6 +468,7 @@ pub const PRDetailsScreen = struct {
             .{ .key = "f", .description = "Switch to the files view" },
             .{ .key = "v", .description = "Open the PR review modal" },
             .{ .key = "m", .description = "Open the PR merge/close modal" },
+            .{ .key = "c", .description = "Check out the PR into a linked worktree" },
             .{ .key = "r", .description = "Refresh pull request details" },
         });
 
@@ -506,6 +518,37 @@ pub const PRDetailsScreen = struct {
         self.merge_action = .merge_commit;
         self.clearModalError();
         self.modal_input.clearRetainingCapacity();
+    }
+
+    fn checkoutWorktree(self: *@This()) !void {
+        const pr = self.pr orelse {
+            try self.setFlashMessage("Pull request details are still loading.", true);
+            return;
+        };
+
+        if (pr.head_ref_oid == null or pr.head_ref_name == null or pr.base_ref_name == null) {
+            try self.setFlashMessage("Checkout metadata is not available for this pull request.", true);
+            return;
+        }
+
+        var result = self.local_git_client.ensurePRWorktree(pr.number) catch |err| {
+            const message = switch (err) {
+                error.NoGitRemote => "No git remote found for this repository.",
+                error.GitCommandFailed => "Git failed while preparing the PR worktree.",
+                else => "Unable to create the PR worktree.",
+            };
+            try self.setFlashMessage(message, true);
+            return;
+        };
+        defer result.deinit(self.allocator);
+
+        const message = if (result.reused_existing)
+            try std.fmt.allocPrint(self.allocator, "Reused worktree: {s}", .{result.path})
+        else
+            try std.fmt.allocPrint(self.allocator, "Created worktree: {s}", .{result.path});
+        defer self.allocator.free(message);
+
+        try self.setFlashMessage(message, false);
     }
 
     fn closeModal(self: *@This()) void {
