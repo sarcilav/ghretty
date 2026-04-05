@@ -2,6 +2,9 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const Screen = @import("screen.zig").Screen;
 const PR = @import("../models/pr.zig").PR;
+const PRDetails = @import("../models/pr.zig").PRDetails;
+const OverviewEvent = @import("../models/pr.zig").OverviewEvent;
+const ReviewThread = @import("../models/pr.zig").ReviewThread;
 const git = @import("../models/git.zig");
 const GitHubClient = @import("../github/client.zig").GitHubClient;
 const layout = @import("../tui/layout.zig");
@@ -10,7 +13,8 @@ const theme = @import("../tui/theme.zig");
 const Section = @import("../tui/section.zig").Section;
 const HelpEntry = @import("../tui/section.zig").HelpEntry;
 const FileDiffSection = @import("../tui/file_diff_section.zig").FileDiffSection;
-const PRDescriptionSection = @import("../tui/pr_description_section.zig").PRDescriptionSection;
+const OverviewSection = @import("../tui/overview_section.zig").OverviewSection;
+const ReviewThreadsSection = @import("../tui/review_threads_section.zig").ReviewThreadsSection;
 const help_modal = @import("../tui/help_modal.zig");
 const review_modal = @import("../tui/review_modal.zig");
 const merge_modal = @import("../tui/merge_modal.zig");
@@ -29,7 +33,7 @@ pub const PRDetailsScreen = struct {
     allocator: std.mem.Allocator,
     github_client: *GitHubClient,
     pr_number: u32 = 0,
-    pr: ?PR = null,
+    pr_details: ?PRDetails = null,
     current_section: ?*Section = null,
     loading: bool = true,
     err_msg: ?[]const u8 = null,
@@ -42,7 +46,9 @@ pub const PRDetailsScreen = struct {
     pr_file_count_text: ?[]const u8 = null,
     pr_additions_text: ?[]const u8 = null,
     pr_deletions_text: ?[]const u8 = null,
-    current_section_type: enum { description, diff } = .description,
+    pr_overview_count_text: ?[]const u8 = null,
+    pr_thread_count_text: ?[]const u8 = null,
+    current_section_type: enum { overview, diff, threads } = .overview,
     active_modal: ActiveModal = .none,
     review_action: PRReviewAction = .approve,
     merge_action: PRMergeAction = .merge_commit,
@@ -65,7 +71,7 @@ pub const PRDetailsScreen = struct {
             .github_client = github_client,
             .pr_number = pr_number,
             .file_diffs = file_diffs,
-            .current_section_type = .description,
+            .current_section_type = .overview,
             .modal_input = TextInput.init(allocator),
         };
         return &self.base;
@@ -93,10 +99,12 @@ pub const PRDetailsScreen = struct {
         if (self.pr_file_count_text) |text| self.allocator.free(text);
         if (self.pr_additions_text) |text| self.allocator.free(text);
         if (self.pr_deletions_text) |text| self.allocator.free(text);
+        if (self.pr_overview_count_text) |text| self.allocator.free(text);
+        if (self.pr_thread_count_text) |text| self.allocator.free(text);
         if (self.flash_message) |message| self.allocator.free(message);
         if (self.modal_error) |message| self.allocator.free(message);
         self.modal_input.deinit();
-        if (self.pr) |*pr| pr.deinit(self.allocator);
+        if (self.pr_details) |*details| details.deinit(self.allocator);
 
         self.allocator.destroy(self.github_client);
         self.allocator.destroy(self);
@@ -125,39 +133,24 @@ pub const PRDetailsScreen = struct {
                 try self.openMergeModal();
                 return;
             },
-            'd' => {
-                // Switch to description section
-                if (self.current_section_type != .description) {
-                    self.current_section_type = .description;
-                    // Recreate the section if PR is loaded
-                    if (self.pr) |pr| {
-                        if (self.current_section) |section| {
-                            section.deinit();
-                        }
-                        if (pr.body) |body| {
-                            self.current_section = try PRDescriptionSection.create(self.allocator, body);
-                        } else {
-                            self.current_section = null;
-                        }
-                    }
+            'o' => {
+                if (self.current_section_type != .overview) {
+                    self.current_section_type = .overview;
+                    try self.recreateCurrentSection();
                 }
                 return;
             },
             'f' => {
-                // Switch to diff section
                 if (self.current_section_type != .diff) {
                     self.current_section_type = .diff;
-                    // Recreate the section if PR is loaded
-                    if (self.pr) |_| {
-                        if (self.current_section) |section| {
-                            section.deinit();
-                        }
-                        if (self.file_diffs.items.len > 0) {
-                            self.current_section = try FileDiffSection.create(self.allocator, self.file_diffs);
-                        } else {
-                            self.current_section = null;
-                        }
-                    }
+                    try self.recreateCurrentSection();
+                }
+                return;
+            },
+            't' => {
+                if (self.current_section_type != .threads) {
+                    self.current_section_type = .threads;
+                    try self.recreateCurrentSection();
                 }
                 return;
             },
@@ -237,12 +230,19 @@ pub const PRDetailsScreen = struct {
             self.allocator.free(text);
             self.pr_deletions_text = null;
         }
-        if (self.pr) |*pr| {
-            pr.deinit(self.allocator);
-            self.pr = null;
+        if (self.pr_overview_count_text) |text| {
+            self.allocator.free(text);
+            self.pr_overview_count_text = null;
         }
-
-        const fetched_pr = self.github_client.fetchPRDetails(self.pr_number) catch |err| {
+        if (self.pr_thread_count_text) |text| {
+            self.allocator.free(text);
+            self.pr_thread_count_text = null;
+        }
+        if (self.pr_details) |*details| {
+            details.deinit(self.allocator);
+            self.pr_details = null;
+        }
+        const fetched_details = self.github_client.fetchPRDetails(self.pr_number) catch |err| {
             self.err_msg = switch (err) {
                 error.GhCommandFailed => "GitHub CLI command failed. Make sure 'gh' is installed and authenticated.",
                 error.MissingField => "Invalid response from GitHub API.",
@@ -251,21 +251,21 @@ pub const PRDetailsScreen = struct {
             return;
         };
 
-        self.pr = fetched_pr;
+        self.pr_details = fetched_details;
 
         // Get file-organized diffs with hunks
-        self.file_diffs = try self.github_client.fetchPRDiff(self.pr.?);
+        self.file_diffs = try self.github_client.fetchPRDiff(self.pr_details.?.pr);
 
         self.pr_title = try std.fmt.allocPrint(
             self.allocator,
             "PR #{}: {s}",
-            .{ self.pr_number, self.pr.?.title },
+            .{ self.pr_number, self.pr_details.?.pr.title },
         );
-        self.pr_author = try std.fmt.allocPrint(self.allocator, "@{s}", .{self.pr.?.author});
-        self.pr_status_badge = try pr_presentation.allocStatusBadge(self.allocator, self.pr.?);
-        self.pr_lifecycle_badge = try self.allocator.dupe(u8, pr_presentation.lifecycleText(self.pr.?));
-        self.pr_review_text = try self.allocator.dupe(u8, pr_presentation.reviewText(self.pr.?));
-        if (self.pr.?.files) |files| {
+        self.pr_author = try std.fmt.allocPrint(self.allocator, "@{s}", .{self.pr_details.?.pr.author});
+        self.pr_status_badge = try pr_presentation.allocStatusBadge(self.allocator, self.pr_details.?.pr);
+        self.pr_lifecycle_badge = try self.allocator.dupe(u8, pr_presentation.lifecycleText(self.pr_details.?.pr));
+        self.pr_review_text = try self.allocator.dupe(u8, pr_presentation.reviewText(self.pr_details.?.pr));
+        if (self.pr_details.?.pr.files) |files| {
             var additions: u32 = 0;
             var deletions: u32 = 0;
             for (files.items) |file| {
@@ -276,20 +276,10 @@ pub const PRDetailsScreen = struct {
             self.pr_additions_text = try std.fmt.allocPrint(self.allocator, "+{}", .{additions});
             self.pr_deletions_text = try std.fmt.allocPrint(self.allocator, "-{}", .{deletions});
         }
+        self.pr_overview_count_text = try std.fmt.allocPrint(self.allocator, "{} overview items", .{self.pr_details.?.overview_events.len});
+        self.pr_thread_count_text = try std.fmt.allocPrint(self.allocator, "{} threads", .{self.pr_details.?.review_threads.len});
 
-        // Create initial section based on current_section_type
-        switch (self.current_section_type) {
-            .description => {
-                if (fetched_pr.body) |body| {
-                    self.current_section = try PRDescriptionSection.create(self.allocator, body);
-                }
-            },
-            .diff => {
-                if (self.file_diffs.items.len > 0) {
-                    self.current_section = try FileDiffSection.create(self.allocator, self.file_diffs);
-                }
-            },
-        }
+        try self.recreateCurrentSection();
     }
 
     pub fn render(screen: *Screen, window: vaxis.Window) !void {
@@ -318,7 +308,8 @@ pub const PRDetailsScreen = struct {
                 .style = theme.header_style,
             });
         }
-        if (self.pr) |pr| {
+        if (self.pr_details) |details| {
+            const pr = details.pr;
             if (header_segments.items.len > 0) {
                 try header_segments.append(self.allocator, .{
                     .text = "\n",
@@ -379,6 +370,26 @@ pub const PRDetailsScreen = struct {
                         .style = theme.danger_style,
                     });
                 }
+                if (self.pr_overview_count_text) |overview_text| {
+                    try header_segments.append(self.allocator, .{
+                        .text = "  ",
+                        .style = theme.normal_style,
+                    });
+                    try header_segments.append(self.allocator, .{
+                        .text = overview_text,
+                        .style = theme.muted_style,
+                    });
+                }
+                if (self.pr_thread_count_text) |thread_text| {
+                    try header_segments.append(self.allocator, .{
+                        .text = "  ",
+                        .style = theme.normal_style,
+                    });
+                    try header_segments.append(self.allocator, .{
+                        .text = thread_text,
+                        .style = theme.muted_style,
+                    });
+                }
             }
 
             if (self.flash_message) |message| {
@@ -398,16 +409,20 @@ pub const PRDetailsScreen = struct {
         }
 
         // Render tabs
-        const desc_active = self.current_section_type == .description;
+        const overview_active = self.current_section_type == .overview;
         const diff_active = self.current_section_type == .diff;
+        const threads_active = self.current_section_type == .threads;
 
-        const desc_tab = "Description";
+        const overview_tab = "Overview";
         const diff_tab = "Files";
+        const threads_tab = "Threads";
 
         _ = tabs_area.print(&.{
-            .{ .text = desc_tab, .style = if (desc_active) theme.selected_row_style else theme.normal_style },
+            .{ .text = overview_tab, .style = if (overview_active) theme.selected_row_style else theme.normal_style },
             .{ .text = " | ", .style = theme.normal_style },
             .{ .text = diff_tab, .style = if (diff_active) theme.selected_row_style else theme.normal_style },
+            .{ .text = " | ", .style = theme.normal_style },
+            .{ .text = threads_tab, .style = if (threads_active) theme.selected_row_style else theme.normal_style },
         }, .{});
 
         // Loading/error states
@@ -429,11 +444,14 @@ pub const PRDetailsScreen = struct {
         } else {
             // No section available (e.g., no description for description section)
             switch (self.current_section_type) {
-                .description => {
-                    _ = content.print(&.{.{ .text = "No description provided" }}, .{});
+                .overview => {
+                    _ = content.print(&.{.{ .text = "No overview content to display" }}, .{});
                 },
                 .diff => {
                     _ = content.print(&.{.{ .text = "No files to display" }}, .{});
+                },
+                .threads => {
+                    _ = content.print(&.{.{ .text = "No review threads to display" }}, .{});
                 },
             }
         }
@@ -453,8 +471,9 @@ pub const PRDetailsScreen = struct {
         defer entries.deinit(self.allocator);
 
         try entries.appendSlice(self.allocator, &.{
-            .{ .key = "d", .description = "Switch to the description view" },
+            .{ .key = "o", .description = "Switch to the overview view" },
             .{ .key = "f", .description = "Switch to the files view" },
+            .{ .key = "t", .description = "Switch to the threads view" },
             .{ .key = "v", .description = "Open the PR review modal" },
             .{ .key = "m", .description = "Open the PR merge/close modal" },
             .{ .key = "r", .description = "Refresh pull request details" },
@@ -473,8 +492,9 @@ pub const PRDetailsScreen = struct {
         });
 
         const title = section_title orelse switch (self.current_section_type) {
-            .description => "Pull Request Details: Description",
+            .overview => "Pull Request Details: Overview",
             .diff => "Pull Request Details: Files",
+            .threads => "Pull Request Details: Threads",
         };
 
         try help_modal.render(window, title, entries.items);
@@ -492,7 +512,7 @@ pub const PRDetailsScreen = struct {
     }
 
     fn openMergeModal(self: *@This()) !void {
-        const pr = self.pr orelse {
+        const pr = if (self.pr_details) |details| details.pr else {
             try self.setFlashMessage("Pull request details are still loading.", true);
             return;
         };
@@ -626,6 +646,31 @@ pub const PRDetailsScreen = struct {
         if (self.modal_error) |current| {
             self.allocator.free(current);
             self.modal_error = null;
+        }
+    }
+
+    fn recreateCurrentSection(self: *@This()) !void {
+        if (self.current_section) |section| {
+            section.deinit();
+            self.current_section = null;
+        }
+
+        switch (self.current_section_type) {
+            .overview => {
+                if (self.pr_details) |details| {
+                    self.current_section = try OverviewSection.create(self.allocator, details.pr.body, details.overview_events);
+                }
+            },
+            .diff => {
+                if (self.file_diffs.items.len > 0) {
+                    self.current_section = try FileDiffSection.create(self.allocator, self.file_diffs);
+                }
+            },
+            .threads => {
+                if (self.pr_details) |details| {
+                    self.current_section = try ReviewThreadsSection.create(self.allocator, details.review_threads);
+                }
+            },
         }
     }
 
